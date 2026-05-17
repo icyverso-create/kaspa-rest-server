@@ -1,4 +1,5 @@
 # encoding: utf-8
+from cachetools import TTLCache
 import logging
 import os
 from asyncio import wait_for
@@ -23,6 +24,10 @@ from models.Transaction import Transaction
 
 from models.TransactionAcceptance import TransactionAcceptance
 from server import app, kaspad_client
+
+
+# Block response cache: blocks are immutable once confirmed
+_block_cache = TTLCache(maxsize=20000, ttl=30)
 
 _logger = logging.getLogger(__name__)
 
@@ -141,17 +146,27 @@ async def get_block(
     """
     Get block information for a given block id
     """
-    block = await get_block_from_kaspad(blockId, includeTransactions, includeColor)
-    if not block and IS_SQL_DB_CONFIGURED:
-        response.headers["X-Data-Source"] = "Database"
+    # Response cache for blocks (immutable once confirmed)
+    cache_key = (blockId, includeTransactions, includeColor)
+    cached = _block_cache.get(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        add_cache_control(cached.get("header", {}).get("blueScore"), cached.get("header", {}).get("timestamp"), response)
+        return cached
+
+    block = None
+    if IS_SQL_DB_CONFIGURED:
         block = await get_block_from_db(blockId, includeTransactions)
         if block:
+            response.headers["X-Data-Source"] = "Database"
             logging.debug(f"Found block {blockId} in database")
             if includeColor:
                 if block["verboseData"]["isChainBlock"]:
                     block["extra"] = {"color": "blue"}
                 else:
                     block["extra"] = {"color": await get_block_color_from_db(block)}
+    if not block:
+        block = await get_block_from_kaspad(blockId, includeTransactions, includeColor)
     if block:
         miner_payload = get_miner_payload_from_block(block)
         if miner_payload:
@@ -164,7 +179,12 @@ async def get_block(
     else:
         raise HTTPException(status_code=404, detail="Block not found", headers={"Cache-Control": "public, max-age=8"})
 
-    add_cache_control(block.get("header", {}).get("blueScore"), block.get("header", {}).get("timestamp"), response)
+    # Cache confirmed blocks
+    blue_score = block.get("header", {}).get("blueScore")
+    if blue_score:
+        _block_cache[cache_key] = block
+    response.headers["X-Cache"] = "MISS"
+    add_cache_control(blue_score, block.get("header", {}).get("timestamp"), response)
     return block
 
 
@@ -248,23 +268,7 @@ async def get_blocks_from_bluescore(
 
     add_cache_control(blueScore, None, response)
 
-    # If the blue score is not older than 1 day, try looking up hashes and finding the blocks in kaspad first
-    if (current_blue_score_data["blue_score"] and current_blue_score_data["blue_score"] - blueScore) / BPS < 86400:
-        async with async_session_blocks() as s:
-            block_hashes = (await s.execute(select(Block.hash).where(Block.blue_score == blueScore))).scalars().all()
-
-        if not block_hashes:
-            return []
-
-        result = []
-        for block_hash in block_hashes:
-            block = await get_block_from_kaspad(block_hash, includeTransactions, False)
-            if block:
-                result.append(block)
-        if result:
-            return result
-
-    # Block hashes not found in kaspad, look up blocks in the db instead
+    # DB-first: always look up blocks in the db directly (kaspad RPC is bottlenecked under high tx volume)
     async with async_session_blocks() as s:
         blocks = (await s.execute(block_join_query().where(Block.blue_score == blueScore))).all()
 
