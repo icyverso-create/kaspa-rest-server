@@ -81,7 +81,7 @@ async def health_state():
     except Exception:
         db_check_status = DBCheckStatus(isSynced=False)
 
-    await kaspad_client.initialize_all()
+    # Use cached kaspad state (maintained by background loop, no blocking gRPC call)
     kaspads = []
 
     rpc_client = await kaspad_rpc_client()
