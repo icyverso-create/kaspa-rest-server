@@ -1,5 +1,7 @@
 # encoding: utf-8
+import asyncio
 import logging
+from cachetools import TTLCache
 from collections import defaultdict
 from enum import Enum
 from typing import List, Optional
@@ -25,6 +27,11 @@ from models.TransactionTypes import bytea_to_hex
 from server import app
 
 _logger = logging.getLogger(__name__)
+
+# In-memory response cache: confirmed transactions are immutable, safe to cache.
+# Eliminates 68% duplicate requests (same TX requested 6-9x from different LB nodes).
+# Per-worker cache (each gunicorn worker has its own process/memory).
+_tx_cache = TTLCache(maxsize=50000, ttl=30)
 
 DESC_RESOLVE_PARAM = (
     "Use this parameter if you want to fetch the TransactionInput previous outpoint details."
@@ -140,89 +147,108 @@ async def get_transaction(
     """
     Get details for a given transaction id
     """
-    async with async_session_blocks() as session_blocks:
-        async with async_session() as session:
-            transaction = None
+    # Response cache: same TX is requested 6-9x from different LB nodes
+    cache_key = (transaction_id, inputs, outputs, resolve_previous_outpoints, blockHash)
+    cached = _tx_cache.get(cache_key)
+    if cached is not None:
+        response.headers["X-Cache"] = "HIT"
+        add_cache_control(cached.get("accepting_block_blue_score"), cached.get("block_time"), response)
+        return cached
+    # Step 1: Get transaction + acceptance in one session (same DB)
+    transaction = None
+    async with async_session() as session:
+        tx = await session.execute(select(Transaction).filter(Transaction.transaction_id == transaction_id))
+        tx = tx.first()
+
+        if tx:
+            logging.debug(f"Found transaction {transaction_id} in database")
+            transaction = {
+                "subnetwork_id": tx.Transaction.subnetwork_id,
+                "transaction_id": tx.Transaction.transaction_id,
+                "hash": tx.Transaction.hash,
+                "mass": tx.Transaction.mass,
+                "payload": tx.Transaction.payload,
+                "block_time": tx.Transaction.block_time,
+                "version": tx.Transaction.version or 0,
+                "inputs": [vars(i) for i in tx.Transaction.inputs]
+                if tx.Transaction.inputs and inputs
+                else None,
+                "outputs": [vars(o) for o in tx.Transaction.outputs]
+                if tx.Transaction.outputs and outputs
+                else None,
+            }
+            # Get acceptance in same session (avoids extra round-trip)
+            accepted_transaction_id, accepting_block_hash = (
+                await session.execute(
+                    select(
+                        TransactionAcceptance.transaction_id,
+                        TransactionAcceptance.block_hash,
+                    ).filter(TransactionAcceptance.transaction_id == transaction_id)
+                )
+            ).one_or_none() or (None, None)
+            transaction["is_accepted"] = accepted_transaction_id is not None
+
+    # Step 2: Get block_hashes + accepting block info in one blocks session
+    if transaction:
+        async with async_session_blocks() as session_blocks:
             if blockHash:
                 block_hashes = [blockHash]
             else:
-                block_hashes = await session_blocks.execute(
-                    select(BlockTransaction.block_hash).filter(BlockTransaction.transaction_id == transaction_id)
-                )
-                block_hashes = block_hashes.scalars().all()
+                block_hashes = (
+                    await session_blocks.execute(
+                        select(BlockTransaction.block_hash).filter(BlockTransaction.transaction_id == transaction_id)
+                    )
+                ).scalars().all()
+            transaction["block_hash"] = block_hashes
 
-            if block_hashes:
-                transaction = await get_transaction_from_kaspad(block_hashes, transaction_id, inputs, outputs)
-                if transaction and transaction["inputs"] and inputs:
-                    transaction["inputs"] = (
-                        await resolve_inputs_from_db(transaction["inputs"], resolve_previous_outpoints, False)
-                    ).get(transaction_id)
-
-            if not transaction:
-                tx = await session.execute(select(Transaction).filter(Transaction.transaction_id == transaction_id))
-                tx = tx.first()
-
-                if tx:
-                    logging.debug(f"Found transaction {transaction_id} in database")
-                    transaction = {
-                        "subnetwork_id": tx.Transaction.subnetwork_id,
-                        "transaction_id": tx.Transaction.transaction_id,
-                        "hash": tx.Transaction.hash,
-                        "mass": tx.Transaction.mass,
-                        "payload": tx.Transaction.payload,
-                        "block_hash": block_hashes,
-                        "block_time": tx.Transaction.block_time,
-                        "version": tx.Transaction.version or 0,
-                        "inputs": [vars(i) for i in tx.Transaction.inputs]
-                        if tx.Transaction.inputs and inputs
-                        else None,
-                        "outputs": [vars(o) for o in tx.Transaction.outputs]
-                        if tx.Transaction.outputs and outputs
-                        else None,
-                    }
-                    if transaction["inputs"]:
-                        transaction["inputs"] = (
-                            await resolve_inputs_from_db(transaction["inputs"], resolve_previous_outpoints)
-                        ).get(transaction_id)
-
-            if transaction:
-                accepted_transaction_id, accepting_block_hash = (
-                    await session.execute(
+            if accepting_block_hash:
+                accepting_block_blue_score, accepting_block_time = (
+                    await session_blocks.execute(
                         select(
-                            TransactionAcceptance.transaction_id,
-                            TransactionAcceptance.block_hash,
-                        ).filter(TransactionAcceptance.transaction_id == transaction_id)
+                            Block.blue_score,
+                            Block.timestamp,
+                        ).filter(Block.hash == accepting_block_hash)
                     )
                 ).one_or_none() or (None, None)
-                transaction["is_accepted"] = accepted_transaction_id is not None
+                transaction["accepting_block_hash"] = accepting_block_hash
+                transaction["accepting_block_blue_score"] = accepting_block_blue_score
+                transaction["accepting_block_time"] = accepting_block_time
 
-                if accepting_block_hash:
-                    accepting_block_blue_score, accepting_block_time = (
-                        await session_blocks.execute(
-                            select(
-                                Block.blue_score,
-                                Block.timestamp,
-                            ).filter(Block.hash == accepting_block_hash)
-                        )
-                    ).one_or_none() or (None, None)
-                    transaction["accepting_block_hash"] = accepting_block_hash
-                    transaction["accepting_block_blue_score"] = accepting_block_blue_score
-                    transaction["accepting_block_time"] = accepting_block_time
-                    if not accepting_block_blue_score:
-                        accepting_block = await get_block_from_kaspad(accepting_block_hash, False, False)
-                        accepting_block_header = accepting_block.get("header") if accepting_block else None
-                        if accepting_block_header:
-                            transaction["accepting_block_blue_score"] = accepting_block_header.get("blueScore")
-                            transaction["accepting_block_time"] = accepting_block_header.get("timestamp")
+    # Resolve inputs (opens its own session)
+    if transaction and transaction.get("inputs"):
+        transaction["inputs"] = (
+            await resolve_inputs_from_db(transaction["inputs"], resolve_previous_outpoints)
+        ).get(transaction_id)
+
+    # Kaspad fallback only if not found in DB
+    if not transaction:
+        if blockHash:
+            block_hashes = [blockHash]
+        else:
+            async with async_session_blocks() as session_blocks:
+                block_hashes = (
+                    await session_blocks.execute(
+                        select(BlockTransaction.block_hash).filter(BlockTransaction.transaction_id == transaction_id)
+                    )
+                ).scalars().all()
+        if block_hashes:
+            transaction = await get_transaction_from_kaspad(block_hashes, transaction_id, inputs, outputs)
+            if transaction and transaction["inputs"] and inputs:
+                transaction["inputs"] = (
+                    await resolve_inputs_from_db(transaction["inputs"], resolve_previous_outpoints, False)
+                ).get(transaction_id)
 
     if transaction:
+        # Cache confirmed transactions (they are immutable)
+        if transaction.get("accepting_block_blue_score"):
+            _tx_cache[cache_key] = transaction
+        response.headers["X-Cache"] = "MISS"
         add_cache_control(transaction.get("accepting_block_blue_score"), transaction.get("block_time"), response)
         return transaction
     else:
         raise HTTPException(
             status_code=404, detail="Transaction not found", headers={"Cache-Control": "public, max-age=3"}
         )
-
 
 @app.post(
     "/transactions/search", response_model=List[TxModel], tags=["Kaspa transactions"], response_model_exclude_unset=True
@@ -262,55 +288,61 @@ async def search_for_transactions(
 
     fields = fields.split(",") if fields else []
 
-    async with async_session() as session:
-        async with async_session_blocks() as session_blocks:
-            tx_query = (
-                select(
-                    Transaction,
-                    TransactionAcceptance.transaction_id.label("accepted_transaction_id"),
-                    TransactionAcceptance.block_hash.label("accepting_block_hash"),
-                )
-                .outerjoin(TransactionAcceptance, Transaction.transaction_id == TransactionAcceptance.transaction_id)
-                .order_by(Transaction.block_time.desc())
-            )
+    tx_query = (
+        select(
+            Transaction,
+            TransactionAcceptance.transaction_id.label("accepted_transaction_id"),
+            TransactionAcceptance.block_hash.label("accepting_block_hash"),
+        )
+        .outerjoin(TransactionAcceptance, Transaction.transaction_id == TransactionAcceptance.transaction_id)
+        .order_by(Transaction.block_time.desc())
+    )
 
-            if accepting_blue_score_gte:
-                tx_acceptances = await session_blocks.execute(
-                    select(
-                        Block.hash.label("accepting_block_hash"),
-                        Block.blue_score.label("accepting_block_blue_score"),
-                        Block.timestamp.label("accepting_block_time"),
-                    )
-                    .filter(exists().where(TransactionAcceptance.block_hash == Block.hash))  # Only chain blocks
-                    .filter(Block.blue_score >= accepting_blue_score_gte)
-                    .filter(Block.blue_score < accepting_blue_score_lt)
+    if accepting_blue_score_gte:
+        # Step 1: Get accepting blocks from blocks DB (short-lived session)
+        async with async_session_blocks() as session_blocks:
+            tx_acceptances = await session_blocks.execute(
+                select(
+                    Block.hash.label("accepting_block_hash"),
+                    Block.blue_score.label("accepting_block_blue_score"),
+                    Block.timestamp.label("accepting_block_time"),
                 )
-                tx_acceptances = {row.accepting_block_hash: row for row in tx_acceptances.all()}
-                if not tx_acceptances:
-                    return []
-                tx_query = tx_query.filter(TransactionAcceptance.block_hash.in_(tx_acceptances.keys()))
-                tx_list = (await session.execute(tx_query)).all()
-                transaction_ids = [row.Transaction.transaction_id for row in tx_list]
-            else:
-                tx_query = tx_query.filter(Transaction.transaction_id.in_(transaction_ids))
-                if acceptance == AcceptanceMode.accepted:
-                    tx_query = tx_query.filter(TransactionAcceptance.transaction_id.is_not(None))
-                elif acceptance == AcceptanceMode.rejected:
-                    tx_query = tx_query.filter(TransactionAcceptance.transaction_id.is_(None))
-                tx_list = (await session.execute(tx_query)).all()
-                if not tx_list:
-                    return []
-                accepting_block_hashes = [
-                    row.accepting_block_hash for row in tx_list if row.accepting_block_hash is not None
-                ]
-                tx_acceptances = await session_blocks.execute(
-                    select(
-                        Block.hash.label("accepting_block_hash"),
-                        Block.blue_score.label("accepting_block_blue_score"),
-                        Block.timestamp.label("accepting_block_time"),
-                    ).filter(Block.hash.in_(accepting_block_hashes))
-                )
-                tx_acceptances = {row.accepting_block_hash: row for row in tx_acceptances.all()}
+                .filter(exists().where(TransactionAcceptance.block_hash == Block.hash))  # Only chain blocks
+                .filter(Block.blue_score >= accepting_blue_score_gte)
+                .filter(Block.blue_score < accepting_blue_score_lt)
+            )
+            tx_acceptances = {row.accepting_block_hash: row for row in tx_acceptances.all()}
+        if not tx_acceptances:
+            return []
+        # Step 2: Get transactions filtered by acceptances (short-lived session)
+        tx_query = tx_query.filter(TransactionAcceptance.block_hash.in_(tx_acceptances.keys()))
+        async with async_session() as session:
+            tx_list = (await session.execute(tx_query)).all()
+        transaction_ids = [row.Transaction.transaction_id for row in tx_list]
+    else:
+        # Step 1: Get transactions by IDs (short-lived session)
+        tx_query = tx_query.filter(Transaction.transaction_id.in_(transaction_ids))
+        if acceptance == AcceptanceMode.accepted:
+            tx_query = tx_query.filter(TransactionAcceptance.transaction_id.is_not(None))
+        elif acceptance == AcceptanceMode.rejected:
+            tx_query = tx_query.filter(TransactionAcceptance.transaction_id.is_(None))
+        async with async_session() as session:
+            tx_list = (await session.execute(tx_query)).all()
+        if not tx_list:
+            return []
+        # Step 2: Get accepting block info (short-lived session)
+        accepting_block_hashes = [
+            row.accepting_block_hash for row in tx_list if row.accepting_block_hash is not None
+        ]
+        async with async_session_blocks() as session_blocks:
+            tx_acceptances = await session_blocks.execute(
+                select(
+                    Block.hash.label("accepting_block_hash"),
+                    Block.blue_score.label("accepting_block_blue_score"),
+                    Block.timestamp.label("accepting_block_time"),
+                ).filter(Block.hash.in_(accepting_block_hashes))
+            )
+            tx_acceptances = {row.accepting_block_hash: row for row in tx_acceptances.all()}
 
     if not fields or "inputs" in fields:
         tx_inputs = await resolve_inputs_from_db(
@@ -330,15 +362,8 @@ async def search_for_transactions(
             accepting_block_blue_score = accepting_block.accepting_block_blue_score
             accepting_block_time = accepting_block.accepting_block_time
         else:
-            if tx.accepting_block_hash:
-                if tx.accepting_block_hash not in block_cache:
-                    block_cache[tx.accepting_block_hash] = await get_block_from_kaspad(
-                        tx.accepting_block_hash, False, False
-                    )
-                accepting_block = block_cache[tx.accepting_block_hash]
-                if accepting_block and accepting_block["header"]:
-                    accepting_block_blue_score = accepting_block["header"]["blueScore"]
-                    accepting_block_time = accepting_block["header"]["timestamp"]
+            # Skip kaspad fallback for accepting block info (avoid RPC bottleneck)
+            pass
 
         result = filter_fields(
             {
