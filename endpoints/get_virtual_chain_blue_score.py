@@ -20,8 +20,11 @@ class BlueScoreResponse(BaseModel):
 @app.get("/info/virtual-chain-blue-score", response_model=BlueScoreResponse, tags=["Kaspa network info"])
 async def get_virtual_selected_parent_blue_score():
     """
-    Returns the blue score of the sink
+    Returns the blue score of the sink (from cache, updated every 5s by background task)
     """
+    if current_blue_score_data.get("blue_score"):
+        return {"blueScore": current_blue_score_data["blue_score"]}
+    # Fallback if cache not yet populated
     rpc_client = await kaspad_rpc_client()
     if rpc_client:
         return await wait_for(rpc_client.get_sink_blue_score(), 10)
@@ -32,6 +35,18 @@ async def get_virtual_selected_parent_blue_score():
         return resp["getSinkBlueScoreResponse"]
 
 
+async def _fetch_blue_score_from_node():
+    """Internal: fetch blue score from node (used by background updater)"""
+    rpc_client = await kaspad_rpc_client()
+    if rpc_client:
+        return await wait_for(rpc_client.get_sink_blue_score(), 10)
+    else:
+        resp = await kaspad_client.request("getSinkBlueScoreRequest")
+        if resp.get("error"):
+            raise Exception(resp["error"])
+        return resp["getSinkBlueScoreResponse"]
+
+
 @app.on_event("startup")
 async def update_blue_score():
     global current_blue_score_data
@@ -39,7 +54,7 @@ async def update_blue_score():
     async def loop():
         while True:
             try:
-                blue_score = await get_virtual_selected_parent_blue_score()
+                blue_score = await _fetch_blue_score_from_node()
                 current_blue_score_data["blue_score"] = int(blue_score["blueScore"])
                 logging.debug(f"Updated current_blue_score: {current_blue_score_data['blue_score']}")
             except Exception as e:
