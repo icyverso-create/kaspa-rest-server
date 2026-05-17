@@ -15,6 +15,12 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+try:
+    from fastapi.responses import ORJSONResponse
+    DEFAULT_RESPONSE_CLASS = ORJSONResponse
+except ImportError:
+    DEFAULT_RESPONSE_CLASS = None
+
 from constants import KASPAD_WRPC_URL
 from dbsession import async_session
 from helper.StrictRoute import StrictRoute
@@ -28,6 +34,7 @@ _logger = logging.getLogger(__name__)
 
 app = FastAPI(
     title="Kaspa REST-API server",
+    default_response_class=DEFAULT_RESPONSE_CLASS or JSONResponse,
     description="REST-API server supporting block, tx and address search, using Kaspad and the indexer db.\n\n"
     "[https://github.com/kaspa-ng/kaspa-rest-server](https://github.com/kaspa-ng/kaspa-rest-server)",
     version=os.getenv("VERSION") or "dev",
@@ -36,6 +43,27 @@ app = FastAPI(
     swagger_ui_parameters={"tryItOutEnabled": True},
 )
 app.router.route_class = StrictRoute
+
+
+class ConcurrencyLimitMiddleware:
+    """
+    Pure ASGI middleware that limits concurrent request processing per worker.
+    Without this, thousands of coroutines fight for a small DB connection pool,
+    causing the event loop to spend 97% CPU on scheduling instead of actual work.
+    Health and info endpoints bypass the limiter to stay responsive.
+    """
+    BYPASS_PATHS = frozenset({"/info/health", "/info/virtual-chain-blue-score", "/ping"})
+
+    def __init__(self, app, max_concurrent: int = 15):
+        self.app = app
+        self._semaphore = asyncio.Semaphore(max_concurrent)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path", "") in self.BYPASS_PATHS:
+            await self.app(scope, receive, send)
+            return
+        async with self._semaphore:
+            await self.app(scope, receive, send)
 
 
 class CacheControlMiddleware(BaseHTTPMiddleware):
@@ -47,6 +75,7 @@ class CacheControlMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(ConcurrencyLimitMiddleware, max_concurrent=int(os.getenv("MAX_CONCURRENT_REQUESTS", "15")))
 app.add_middleware(LimitUploadSize, max_upload_size=200_000)  # ~1MB
 
 app.add_middleware(
